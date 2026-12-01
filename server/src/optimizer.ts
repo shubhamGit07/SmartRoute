@@ -412,3 +412,28 @@ export async function getRoadRoute(points: Point[]): Promise<[number, number][]>
     return points.map((p) => [p.lat, p.lng]);
   }
 }
+
+/**
+ * Real driving distance + duration between two points (OSRM /route, no geometry).
+ * Used for fare quotes so the price, the distance shown on the map and the stored
+ * order all come from the SAME number. Falls back to Haversine x road factor.
+ */
+export async function roadTrip(
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number },
+): Promise<{ km: number; minutes: number; source: "OSRM" | "HAVERSINE_FALLBACK" }> {
+  try {
+    const res = await fetch(
+      `${OSRM_BASE}/route/v1/driving/${a.lng},${a.lat};${b.lng},${b.lat}?overview=false`,
+      { signal: AbortSignal.timeout(8000) },
+    );
+    if (!res.ok) throw new Error(`OSRM route failed (${res.status})`);
+    const json: any = await res.json();
+    const r = json.routes?.[0];
+    if (!r || !Number.isFinite(r.distance) || !Number.isFinite(r.duration)) throw new Error("No route");
+    return { km: r.distance / 1000, minutes: r.duration / 60, source: "OSRM" };
+  } catch {
+    const km = haversineKm(a, b) * ROAD_FACTOR;
+    return { km, minutes: (km / 22) * 60, source: "HAVERSINE_FALLBACK" };
+  }
+}
