@@ -60,12 +60,15 @@ const orderInclude = {
   rider: { include: { user: publicUser } },
 } as const;
 
-// Fare model (single source of truth; mirrors the client's preview formula)
+// Fare model: authoritative server-side pricing used by both quote preview and order creation.
 function quote(pickup: { lat: number; lng: number }, drop: { lat: number; lng: number }, priority: 'STANDARD' | 'EXPRESS') {
   const roadKm = haversineKm(pickup, drop) * 1.25;
-  const fare = Math.round((35 + roadKm * 10 + (priority === 'EXPRESS' ? 25 : 0)) * 100) / 100;
+  const baseFare = 35;
+  const expressFee = priority === 'EXPRESS' ? 25 : 0;
+  const distanceCharge = Math.round(roadKm * 10 * 100) / 100;
+  const fare = Math.round((baseFare + distanceCharge + expressFee) * 100) / 100;
   const etaMinutes = Math.max(10, Math.round((roadKm / 22) * 60));
-  return { roadKm, fare, etaMinutes };
+  return { roadKm, fare, etaMinutes, baseFare, distanceCharge, expressFee };
 }
 
 async function getDemoRider() {
@@ -162,6 +165,29 @@ app.get('/api/health', async (_req, res) => {
   } catch {
     res.status(503).json({ ok: false, service: 'SmartRoute API', database: 'disconnected' });
   }
+});
+
+/* ------------------------------------------------------------------ */
+/* Customer fare quote (server is the single source of truth)          */
+/* ------------------------------------------------------------------ */
+const QuoteBody = z.object({
+  pickupLat: z.number().min(-90).max(90), pickupLng: z.number().min(-180).max(180),
+  dropLat: z.number().min(-90).max(90), dropLng: z.number().min(-180).max(180),
+  priority: z.string().optional(),
+});
+
+app.post('/api/quote', async (req, res) => {
+  const parsed = QuoteBody.safeParse(req.body ?? {});
+  if (!parsed.success) return apiError(res, 400, 'Valid pickup and drop coordinates are required.');
+  const b = parsed.data;
+  if (haversineKm({ lat: b.pickupLat, lng: b.pickupLng }, { lat: b.dropLat, lng: b.dropLng }) < 0.05) {
+    return apiError(res, 400, 'Pickup and drop-off are too close together.');
+  }
+  const priority = b.priority?.toUpperCase() === 'EXPRESS' ? 'EXPRESS' : 'STANDARD';
+  const q = quote({ lat: b.pickupLat, lng: b.pickupLng }, { lat: b.dropLat, lng: b.dropLng }, priority);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ roadKm: Math.round(q.roadKm * 100) / 100, fare: q.fare, etaMinutes: q.etaMinutes,
+    baseFare: q.baseFare, distanceCharge: q.distanceCharge, expressFee: q.expressFee, currency: 'INR' });
 });
 
 /* ------------------------------------------------------------------ */
