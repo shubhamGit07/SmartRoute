@@ -61,7 +61,7 @@ const PAGE_SIZE = 8;
 const statusLabel = (s) =>
   s ? s.replaceAll("_", " ").toLowerCase().replace(/^./, (c) => c.toUpperCase()) : "Unknown";
 // CUID IDs share a common prefix, so show the unique trailing characters.
-const shortId = (id) => (id ? `#${String(id).slice(-8).toUpperCase()}` : "—");
+const shortId = (id) => (id ? `#${String(id).toUpperCase()}` : "—");
 const fmtKm = (v) => (Number.isFinite(Number(v)) && v !== null && v !== undefined ? `${Number(v).toFixed(2)} km` : "—");
 const fmtMs = (v) => (Number.isFinite(Number(v)) && v !== null && v !== undefined ? `${Number(v).toFixed(1)} ms` : "—");
 /* (fifo - optimized) / fifo * 100 */
@@ -210,32 +210,23 @@ function useBackend(active) {
       const healthData = await health.json();
       if (!healthData.ok) throw new Error("Backend/database health check failed");
       // Public demo APIs: shared data feed for Customer, Rider, Admin and Research.
-      const [routesRes, historyRes, ordersRes, ridersRes, riderOrdersRes] = await Promise.all([
+      const [routesRes, historyRes, ordersRes, ridersRes] = await Promise.all([
         fetch(`${API_BASE}/api/routes`),
         fetch(`${API_BASE}/api/benchmark`),
         fetch(`${API_BASE}/api/orders/my`),
         fetch(`${API_BASE}/api/admin/riders`),
-        fetch(`${API_BASE}/api/rider/orders`),
       ]);
-      const [routesData, historyData, ordersData, ridersData, riderOrdersData] = await Promise.all([
+      const [routesData, historyData, ordersData, ridersData] = await Promise.all([
         routesRes.ok ? routesRes.json() : Promise.resolve(null),
         historyRes.ok ? historyRes.json() : Promise.resolve([]),
         ordersRes.ok ? ordersRes.json() : Promise.resolve([]),
         ridersRes.ok ? ridersRes.json() : Promise.resolve([]),
-        riderOrdersRes.ok ? riderOrdersRes.json() : Promise.resolve([]),
       ]);
-      // Merge both public order feeds by ID, then keep the newest orders first.
-      const mergedOrders = new Map();
-      [ordersData, riderOrdersData].forEach((list) => {
-        if (Array.isArray(list)) list.forEach((order) => {
-          if (order?.id) mergedOrders.set(order.id, { ...mergedOrders.get(order.id), ...order });
-        });
-      });
       setRoutes(routesData);
       setHistory(Array.isArray(historyData) ? historyData : []);
-      setOrders([...mergedOrders.values()].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0)));
+      setOrders(Array.isArray(ordersData) ? ordersData.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0)) : []);
       setRiders(Array.isArray(ridersData) ? ridersData : []);
-      const failed = [routesRes, historyRes, ordersRes, ridersRes, riderOrdersRes].filter((r) => !r.ok);
+      const failed = [routesRes, historyRes, ordersRes, ridersRes].filter((r) => !r.ok);
       if (failed.length) console.warn('Some SmartRoute endpoints returned errors:', failed.map((r) => r.status));
     } catch (e) {
       console.error(e);
@@ -299,21 +290,38 @@ function CustomerPortal({ toast, onBooked }) {
   const [resetOpen, setResetOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [booked, setBooked] = useState(null);
-  /* ---- fare (same formula as before, itemised) ---- */
-  const fare = useMemo(() => {
-    if (!route || !pickup || !drop) return null;
-    // Keep the displayed fare consistent with the backend order-creation formula:
-    // straight-line distance × 1.25, then ₹10/km, ₹35 base, ₹25 express.
-    const straightKm = Math.hypot(
-      (pickup.lng - drop.lng) * 85,
-      (pickup.lat - drop.lat) * 111
-    );
-    const estimatedRoadKm = straightKm * 1.25;
-    const distanceCharge = estimatedRoadKm * PER_KM;
-    const express = priority === "express" ? EXPRESS_FEE : 0;
-    const total = Math.round((BASE_FARE + distanceCharge + express) * 100) / 100;
-    return { base: BASE_FARE, distanceCharge, express, total, estimatedRoadKm };
-  }, [route, pickup, drop, priority]);
+  /* ---- fare: always ask the backend; order creation stores this same quote ---- */
+  const [fare, setFare] = useState(null);
+  const [fareLoading, setFareLoading] = useState(false);
+  useEffect(() => {
+    if (!pickup || !drop) { setFare(null); return undefined; }
+    const controller = new AbortController();
+    setFareLoading(true);
+    fetch(`${API_BASE}/api/quote`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pickupLat: pickup.lat, pickupLng: pickup.lng,
+        dropLat: drop.lat, dropLng: drop.lng,
+        priority: priority.toUpperCase(),
+      }),
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "Fare quote unavailable");
+        setFare({
+          base: data.baseFare,
+          distanceCharge: data.distanceCharge,
+          express: data.expressFee,
+          total: data.fare,
+          estimatedRoadKm: data.roadKm,
+        });
+      })
+      .catch((error) => { if (error.name !== "AbortError") setFare(null); })
+      .finally(() => { if (!controller.signal.aborted) setFareLoading(false); });
+    return () => controller.abort();
+  }, [pickup?.lat, pickup?.lng, drop?.lat, drop?.lng, priority]);
   /* ---- location setters ---- */
   const setLocation = (m, loc) => {
     if (m === "pickup") setPickup(loc);
@@ -414,7 +422,7 @@ function CustomerPortal({ toast, onBooked }) {
   if (!drop) errors.drop = "Choose a drop-off location.";
   if (!item.trim()) errors.item = "Describe what is being delivered.";
   if (pickup && drop && !route && !routing && !routeError) errors.route = "Route is not ready yet.";
-  const blocked = Object.keys(errors).length > 0 || !!routeError || routing;
+  const blocked = Object.keys(errors).length > 0 || !!routeError || routing || fareLoading || !fare;
   function tryBook() {
     setTouched(true);
     if (blocked) return;
@@ -558,7 +566,7 @@ function CustomerPortal({ toast, onBooked }) {
         </div>
         {/* estimate */}
         <div className="estimate" aria-live="polite">
-          {routing ? (
+          {routing || fareLoading ? (
             <>
               <div className="estimate-top">
                 <div><span>Distance</span><div className="skeleton" style={{ height: 24, width: 70 }} /></div>
@@ -592,7 +600,8 @@ function CustomerPortal({ toast, onBooked }) {
         {booked ? (
           <div className="success-card">
             <strong>Order placed</strong>
-            <p className="note">Your delivery is in the queue. Track its status from the Rider and Orders views.</p>
+            <p className="note">Order ID: <strong className="mono">{shortId(booked.id)}</strong></p>
+            <p className="note">Final fare: <strong>₹{Number(booked.fare ?? 0).toFixed(2)}</strong>. Track its status from the Orders view.</p>
             <button className="btn btn-block" onClick={resetAll}>Plan another delivery</button>
           </div>
         ) : (
@@ -642,7 +651,7 @@ function CustomerPortal({ toast, onBooked }) {
             <>
               <button className="btn" onClick={() => setConfirmOpen(false)} disabled={submitting}>Back</button>
               <button className="btn btn-primary" onClick={confirmBooking} disabled={submitting}>
-                {submitting ? <><Loader2 size={16} className="spin" /> Placing…</> : `Confirm ₹${fare.total} & book`}
+                {submitting ? <><Loader2 size={16} className="spin" /> Placing…</> : `Confirm ₹${Number(fare.total).toFixed(2)} & book`}
               </button>
             </>
           }
@@ -676,20 +685,60 @@ function CustomerPortal({ toast, onBooked }) {
    RIDER APP
 ===================================================== */
 function RiderApp({ data, toast }) {
+  const [token, setToken] = useState(() => localStorage.getItem("smartroute_rider_token") || "");
+  const [profile, setProfile] = useState(null);
+  const [authMode, setAuthMode] = useState("login");
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
   const [orders, setOrders] = useState([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [riderError, setRiderError] = useState("");
   const [updating, setUpdating] = useState(null);
   const [sharing, setSharing] = useState(false);
+  const [availabilityBusy, setAvailabilityBusy] = useState(false);
   const watchRef = useRef(null);
   const lastSent = useRef(0);
+  const authHeaders = () => token ? { Authorization: `Bearer ${token}` } : {};
+  const logout = () => {
+    if (watchRef.current != null && navigator.geolocation) navigator.geolocation.clearWatch(watchRef.current);
+    watchRef.current = null;
+    setSharing(false);
+    localStorage.removeItem("smartroute_rider_token");
+    setToken("");
+    setProfile(null);
+    setOrders([]);
+  };
+  async function authenticate(event) {
+    event.preventDefault();
+    setAuthBusy(true);
+    setRiderError("");
+    try {
+      const endpoint = authMode === "login" ? "login" : "register";
+      const payload = authMode === "login" ? { email, password } : { name, email, password };
+      const res = await fetch(`${API_BASE}/api/rider/${endpoint}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      const result = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(result.error || "Rider authentication failed");
+      localStorage.setItem("smartroute_rider_token", result.token);
+      setToken(result.token);
+      setProfile(result.rider);
+      setPassword("");
+      toast(authMode === "login" ? "Rider logged in" : "Rider account created");
+    } catch (error) {
+      setRiderError(error.message || "Authentication failed");
+    } finally { setAuthBusy(false); }
+  }
   async function sendLocation(latitude, longitude, heading) {
     try {
-      await fetch(`${API_BASE}/api/rider/location`, {
+      const res = await fetch(`${API_BASE}/api/rider/location`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ latitude, longitude, ...(Number.isFinite(heading) ? { heading } : {}) }),
       });
+      if (res.status === 401) logout();
     } catch { /* the next GPS fix retries */ }
   }
   function toggleGps() {
@@ -702,7 +751,7 @@ function RiderApp({ data, toast }) {
     if (!navigator.geolocation) { toast("Geolocation is not supported on this device", "error"); return; }
     watchRef.current = navigator.geolocation.watchPosition(
       (pos) => {
-        if (Date.now() - lastSent.current < 5000) return; // throttle: one update / 5 s
+        if (Date.now() - lastSent.current < 5000) return;
         lastSent.current = Date.now();
         sendLocation(pos.coords.latitude, pos.coords.longitude, pos.coords.heading);
       },
@@ -712,44 +761,46 @@ function RiderApp({ data, toast }) {
     setSharing(true);
     toast("Sharing live location");
   }
-  useEffect(() => () => { if (watchRef.current != null) navigator.geolocation.clearWatch(watchRef.current); }, []);
+  useEffect(() => () => { if (watchRef.current != null && navigator.geolocation) navigator.geolocation.clearWatch(watchRef.current); }, []);
   async function useDemoLocation() {
     await sendLocation(28.5355 + (Math.random() - 0.5) * 0.02, 77.391 + (Math.random() - 0.5) * 0.02);
-    toast("Demo rider placed in Noida");
+    toast("Demo location sent for this rider");
   }
   async function loadRiderOrders() {
+    if (!token) return;
     setOrdersLoading(true);
     setRiderError("");
     try {
-      const res = await fetch(`${API_BASE}/api/rider/orders`);
-      const result = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(result.error || `Request failed (${res.status})`);
+      const [ordersRes, profileRes] = await Promise.all([
+        fetch(`${API_BASE}/api/rider/orders`, { headers: authHeaders() }),
+        fetch(`${API_BASE}/api/rider/profile`, { headers: authHeaders() }),
+      ]);
+      const result = await ordersRes.json().catch(() => ({}));
+      if (ordersRes.status === 401 || profileRes.status === 401) { logout(); throw new Error("Session expired. Please log in again."); }
+      if (!ordersRes.ok) throw new Error(result.error || `Request failed (${ordersRes.status})`);
       setOrders(Array.isArray(result) ? result : []);
-    } catch (e) {
-      setRiderError(e.message || "Unable to load rider orders");
-    } finally {
-      setOrdersLoading(false);
-    }
+      if (profileRes.ok) setProfile(await profileRes.json());
+    } catch (error) {
+      setRiderError(error.message || "Unable to load rider orders");
+    } finally { setOrdersLoading(false); }
   }
   useEffect(() => {
+    if (!token) return undefined;
     loadRiderOrders();
     const timer = setInterval(loadRiderOrders, 15000);
     return () => clearInterval(timer);
-  }, []);
+  }, [token]);
   async function acceptOrder(order) {
     setUpdating(order.id);
     setRiderError("");
     try {
-      const res = await fetch(`${API_BASE}/api/rider/orders/${order.id}/accept`, { method: "POST" });
+      const res = await fetch(`${API_BASE}/api/rider/orders/${order.id}/accept`, { method: "POST", headers: authHeaders() });
       const result = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(result.error || "Could not accept order");
       await loadRiderOrders();
       toast("Order accepted");
-    } catch (e) {
-      setRiderError(e.message || "Unable to accept order");
-    } finally {
-      setUpdating(null);
-    }
+    } catch (error) { setRiderError(error.message || "Unable to accept order"); }
+    finally { setUpdating(null); }
   }
   async function advanceOrder(order) {
     const nextStatus = { ACCEPTED: "PICKED_UP", PICKED_UP: "IN_TRANSIT", IN_TRANSIT: "DELIVERED" }[order.status];
@@ -758,19 +809,47 @@ function RiderApp({ data, toast }) {
     setRiderError("");
     try {
       const res = await fetch(`${API_BASE}/api/rider/orders/${order.id}/status`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        method: "PATCH", headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ status: nextStatus }),
       });
       const result = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(result.error || "Status update failed");
       await loadRiderOrders();
       toast(`Order status updated to ${statusLabel(nextStatus)}`);
-    } catch (e) {
-      setRiderError(e.message || "Unable to update order");
-    } finally {
-      setUpdating(null);
-    }
+    } catch (error) { setRiderError(error.message || "Unable to update order"); }
+    finally { setUpdating(null); }
+  }
+  if (!token || !profile) {
+    return (
+      <section className="card" style={{ maxWidth: 520, margin: "24px auto" }}>
+        <div className="card-head"><div><h2>{authMode === "login" ? "Rider login" : "Create rider account"}</h2><p>Each rider has a separate account and permanent Rider ID.</p></div></div>
+        <form className="card-body" onSubmit={authenticate} style={{ display: "grid", gap: 12 }}>
+          {riderError && <ErrorBanner message={riderError} />}
+          {authMode === "register" && <label className="field">Full name<input className="input" value={name} onChange={(e) => setName(e.target.value)} minLength={2} maxLength={100} required /></label>}
+          <label className="field">Email<input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required /></label>
+          <label className="field">Password<input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} minLength={authMode === "register" ? 8 : 1} required /></label>
+          {authMode === "register" && <small className="note">Use at least 8 characters. Your password is stored as a salted hash.</small>}
+          <button className="btn btn-primary btn-block" type="submit" disabled={authBusy}>{authBusy ? "Please wait…" : authMode === "login" ? "Login" : "Create account"}</button>
+          <button className="btn btn-block" type="button" onClick={() => { setAuthMode(authMode === "login" ? "register" : "login"); setRiderError(""); }}>
+            {authMode === "login" ? "New rider? Create an account" : "Already registered? Login"}
+          </button>
+        </form>
+      </section>
+    );
+  }
+  async function toggleAvailability() {
+    setAvailabilityBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/rider/availability`, {
+        method: "PATCH", headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ available: !profile.available }),
+      });
+      const result = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(result.error || "Could not update availability");
+      setProfile((current) => ({ ...current, available: result.available }));
+      toast(result.available ? "You are now available for orders" : "You are now offline");
+    } catch (error) { setRiderError(error.message); }
+    finally { setAvailabilityBusy(false); }
   }
   const activeOrders = orders.filter((o) => !["DELIVERED", "CANCELLED"].includes(o.status));
   const deliveredCount = orders.filter((o) => o.status === "DELIVERED").length;
@@ -778,20 +857,22 @@ function RiderApp({ data, toast }) {
     <>
       {riderError && <ErrorBanner message={riderError} onRetry={loadRiderOrders} />}
       <div className="toolbar" style={{ justifyContent: "space-between" }}>
-        <div><strong>Rider Dashboard</strong><small className="note">Authentication disabled for demo</small></div>
+        <div><strong>Welcome, {profile.user?.name || "Rider"}</strong><small className="note">Rider ID: <b className="mono">{profile.id}</b></small></div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button className={`btn btn-sm ${sharing ? "btn-primary" : ""}`} onClick={toggleGps}><Crosshair size={14} /> {sharing ? "Stop sharing GPS" : "Share my GPS"}</button>
+          <button className="btn btn-sm" onClick={toggleAvailability} disabled={availabilityBusy}>{availabilityBusy ? "Updating…" : profile.available ? "Go offline" : "Go available"}</button>
           <button className="btn btn-sm" onClick={useDemoLocation}><MapPin size={14} /> Demo location</button>
           <button className="btn btn-sm" onClick={loadRiderOrders} disabled={ordersLoading}><RefreshCw size={14} className={ordersLoading ? "spin" : ""} /> Refresh</button>
+          <button className="btn btn-sm" onClick={logout}>Logout</button>
         </div>
       </div>
       <div className="kpis">
         <Kpi label="Active deliveries" value={activeOrders.length} loading={ordersLoading} />
         <Kpi label="Delivered" value={deliveredCount} loading={ordersLoading} />
-        <Kpi label="Rider status" value="Online" good />
+        <Kpi label="Rider status" value={profile.available ? "Available" : "Offline"} good={profile.available} />
       </div>
       {ordersLoading ? <div className="skeleton" style={{ height: 180 }} /> : activeOrders.length === 0 ? (
-        <div className="card"><Empty icon={Truck} title="No active deliveries" text="Pending orders and your assigned deliveries will appear here." /></div>
+        <div className="card"><Empty icon={Truck} title="No active deliveries" text="Pending marketplace orders and your assigned deliveries will appear here." /></div>
       ) : (
         <div className="rider-grid">
           {activeOrders.map((o) => {
@@ -804,11 +885,12 @@ function RiderApp({ data, toast }) {
                   <div className="route-stop"><span className="pin p">P</span><div><b>{o.pickupName || "Pickup point"}</b><p>{o.pickupAddress || "—"}</p></div></div>
                   <div className="route-stop"><span className="pin d">D</span><div><b>{o.dropName || "Destination"}</b><p>{o.dropAddress || "—"}</p></div></div>
                 </div>
-                <div className="order-meta num"><span>{o.priority || "Standard"}</span><span>₹{o.fare ?? "—"}</span><span>ETA {o.etaMinutes ?? "—"} min</span></div>
-                <div className="steps" aria-hidden="true">{flow.map((s, i) => <i key={s} className={i <= step ? "done" : ""} />)}</div>
+                <div className="order-meta num"><span>{o.priority || "Standard"}</span><span>₹{o.fare != null ? Number(o.fare).toFixed(2) : "—"}</span><span>ETA {o.etaMinutes ?? "—"} min</span></div>
+                <div className="steps" aria-hidden="true">{flow.map((status, i) => <i key={status} className={i <= step ? "done" : ""} />)}</div>
                 <div className="order-foot">
-                  {o.status === "PENDING" && !o.riderId ? <button className="btn btn-primary btn-block" onClick={() => acceptOrder(o)} disabled={updating === o.id}>{updating === o.id ? <Loader2 size={16} className="spin" /> : <CheckCircle2 size={16} />} Accept order</button> :
-                    <button className="btn btn-primary btn-block" onClick={() => advanceOrder(o)} disabled={updating === o.id || !({ ACCEPTED: true, PICKED_UP: true, IN_TRANSIT: true }[o.status])}>{updating === o.id ? <Loader2 size={16} className="spin" /> : <CheckCircle2 size={16} />} {({ ACCEPTED: "Confirm pickup", PICKED_UP: "Start transit", IN_TRANSIT: "Mark delivered" }[o.status] || "No action")}</button>}
+                  {o.status === "PENDING" && !o.riderId
+                    ? <button className="btn btn-primary btn-block" onClick={() => acceptOrder(o)} disabled={updating === o.id}>{updating === o.id ? <Loader2 size={16} className="spin" /> : <CheckCircle2 size={16} />} Accept order</button>
+                    : <button className="btn btn-primary btn-block" onClick={() => advanceOrder(o)} disabled={updating === o.id || !({ ACCEPTED: true, PICKED_UP: true, IN_TRANSIT: true }[o.status])}>{updating === o.id ? <Loader2 size={16} className="spin" /> : <CheckCircle2 size={16} />} {({ ACCEPTED: "Confirm pickup", PICKED_UP: "Start transit", IN_TRANSIT: "Mark delivered" }[o.status] || "No action")}</button>}
                 </div>
               </article>
             );
@@ -827,7 +909,7 @@ function AdminDashboard({ data }) {
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [sort, setSort] = useState({ key: null, dir: "asc" });
   const [page, setPage] = useState(1);
-  const riderName = useMemo(() => Object.fromEntries(riders.map((r) => [r.id, r.name || shortId(r.id)])), [riders]);
+  const riderName = useMemo(() => Object.fromEntries(riders.map((r) => [r.id, r.user?.name || r.name || shortId(r.id)])), [riders]);
   const skeleton = loading && !loaded;
   const total = orders.length;
   const pending = orders.filter((o) => o.status === "PENDING").length;
@@ -922,7 +1004,7 @@ function AdminDashboard({ data }) {
                         <td data-label="Rider">{o.riderId ? riderName[o.riderId] || shortId(o.riderId) : <span className="note">Unassigned</span>}</td>
                         <td data-label="Status"><StatusBadge status={o.status} /></td>
                         <td data-label="Type"><PriorityBadge priority={o.priority} /></td>
-                        <td data-label="Fare" className="mono">{o.fare != null ? `₹${o.fare}` : "—"}</td>
+                        <td data-label="Fare" className="mono">{o.fare != null ? `₹${Number(o.fare).toFixed(2)}` : "—"}</td>
                         <td data-label="ETA" className="mono">{o.etaMinutes != null ? `${o.etaMinutes} min` : "—"}</td>
                       </tr>
                     ))}

@@ -3,16 +3,16 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
- "scripts": {
-  "dev": "tsx watch src/index.ts",
-  "start": "tsx src/index.ts",
-  "build": "tsc",
-  "db:push": "prisma db push",
-  "db:seed": "tsx src/seed.ts",
-  "prisma:generate": "prisma generate",
-  "prisma:validate": "prisma validate",
-  "test": "tsx test/optimizer.test.ts"
-},
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "build": "tsc",
+    "db:push": "prisma db push",
+    "db:seed": "tsx src/seed.ts",
+    "prisma:generate": "prisma generate",
+    "prisma:validate": "prisma validate",
+    "test": "tsx test/optimizer.test.ts"
+  },
   "dependencies": {
     "@prisma/client": "^6.0.0",
     "cors": "^2.8.5",

@@ -4,6 +4,8 @@ import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import http from 'http';
+import { createHmac, randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
 import { Server } from 'socket.io';
 import { z } from 'zod';
 import { prisma } from './db.js';
@@ -71,20 +73,70 @@ function quote(pickup: { lat: number; lng: number }, drop: { lat: number; lng: n
   return { roadKm, fare, etaMinutes, baseFare, distanceCharge, expressFee };
 }
 
-async function getDemoRider() {
-  const email = 'demo-rider@smartroute.local';
-  const find = () => prisma.rider.findFirst({ where: { user: { email } }, include: { user: publicUser } });
-  const existing = await find();
-  if (existing) return existing;
-  try {
-    await prisma.user.create({
-      data: { name: 'Demo Rider', email, passwordHash: null, role: 'RIDER', riderProfile: { create: { available: true } } },
-    });
-  } catch {
-    /* two requests raced on the unique e-mail: fine, the other one won */
-  }
-  return (await find())!;
+
+const scrypt = promisify(scryptCallback);
+const TOKEN_SECRET = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? '' : 'smartroute-local-development-secret-change-me');
+if (!TOKEN_SECRET) throw new Error('JWT_SECRET must be set in production (use a random secret of at least 32 characters).');
+
+type RiderClaims = { sub: string; riderId: string; role: 'RIDER'; exp: number };
+function signToken(claims: RiderClaims) {
+  const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  const signature = createHmac('sha256', TOKEN_SECRET).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
 }
+function verifyToken(token: string): RiderClaims | null {
+  const [payload, signature] = token.split('.');
+  if (!payload || !signature) return null;
+  const expected = createHmac('sha256', TOKEN_SECRET).update(payload).digest();
+  let actual: Buffer;
+  try { actual = Buffer.from(signature, 'base64url'); } catch { return null; }
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as RiderClaims;
+    if (claims.role !== 'RIDER' || !claims.sub || !claims.riderId || claims.exp < Math.floor(Date.now() / 1000)) return null;
+    return claims;
+  } catch { return null; }
+}
+async function hashPassword(password: string) {
+  const salt = randomBytes(16).toString('hex');
+  const key = await scrypt(password, salt, 64) as Buffer;
+  return `scrypt:${salt}:${key.toString('hex')}`;
+}
+async function verifyPassword(password: string, stored: string) {
+  const [scheme, salt, keyHex] = stored.split(':');
+  if (scheme !== 'scrypt' || !salt || !keyHex) return false;
+  const expected = Buffer.from(keyHex, 'hex');
+  const actual = await scrypt(password, salt, expected.length) as Buffer;
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+async function issueRiderToken(rider: { id: string; userId: string }) {
+  return signToken({ sub: rider.userId, riderId: rider.id, role: 'RIDER', exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7 });
+}
+async function requireRider(req: Request, res: Response, next: NextFunction) {
+  try {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+    const claims = token ? verifyToken(token) : null;
+    if (!claims) return apiError(res, 401, 'Please log in with your rider account.');
+    const rider = await prisma.rider.findFirst({
+      where: { id: claims.riderId, userId: claims.sub, user: { role: 'RIDER' } },
+      include: { user: publicUser },
+    });
+    if (!rider) return apiError(res, 401, 'Rider account not found. Please log in again.');
+    (req as any).rider = rider;
+    next();
+  } catch (error) { next(error); }
+}
+const riderRegisterBody = z.object({
+  name: z.string().trim().min(2).max(100),
+  email: z.string().trim().email().max(254),
+  password: z.string().min(8).max(128),
+});
+const riderLoginBody = z.object({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(1).max(128),
+});
+
 
 const statusTimestamps = (s: OrderStatus) => {
   const now = new Date();
@@ -118,12 +170,12 @@ function schedulePush() {
 /* Route optimisation for the live fleet                               */
 /* ------------------------------------------------------------------ */
 async function currentRoutes() {
-  const rider = await prisma.rider.findFirst({ where: { available: true }, orderBy: { updatedAt: 'desc' } });
+  const rider = await prisma.rider.findFirst({ where: { available: true, latitude: { not: null }, longitude: { not: null } }, orderBy: { updatedAt: 'desc' }, include: { user: publicUser } });
   const orders = await prisma.order.findMany({
     where: {
       status: { notIn: ['DELIVERED', 'CANCELLED'] },
       // this rider's jobs + open marketplace jobs (not other riders' jobs)
-      OR: [{ riderId: rider?.id ?? '__none__' }, { riderId: null, status: 'PENDING' }],
+      riderId: rider?.id ?? '__none__',
     },
     orderBy: { createdAt: 'asc' },
   });
@@ -255,25 +307,82 @@ app.get('/api/orders/:id/events', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
-/* ------------------------------------------------------------------ */
-/* Rider (demo mode: single shared rider, no auth)                     */
-/* ------------------------------------------------------------------ */
-app.get('/api/rider/profile', async (_req, res, next) => { try { res.json(await getDemoRider()); } catch (e) { next(e); } });
 
-app.patch('/api/rider/availability', writeLimiter, async (req, res, next) => {
+/* ------------------------------------------------------------------ */
+/* Rider account registration and login                                */
+/* ------------------------------------------------------------------ */
+app.post('/api/rider/register', writeLimiter, async (req, res, next) => {
+  try {
+    const parsed = riderRegisterBody.safeParse(req.body ?? {});
+    if (!parsed.success) return apiError(res, 400, parsed.error.issues[0]?.message || 'Invalid registration details.');
+    const { name, email, password } = parsed.data;
+    const normalizedEmail = email.toLowerCase();
+    const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    if (existing) return apiError(res, 409, 'An account with this email already exists.');
+    const passwordHash = await hashPassword(password);
+    const user = await prisma.user.create({
+      data: {
+        name, email: normalizedEmail, passwordHash, role: 'RIDER',
+        riderProfile: { create: { available: false } },
+      },
+      include: { riderProfile: true },
+    });
+    const rider = user.riderProfile!;
+    const token = await issueRiderToken({ id: rider.id, userId: user.id });
+    res.status(201).json({
+      token,
+      rider: { id: rider.id, available: rider.available, user: { id: user.id, name: user.name, role: user.role } },
+    });
+  } catch (e: any) {
+    if (e?.code === 'P2002') return apiError(res, 409, 'An account with this email already exists.');
+    next(e);
+  }
+});
+
+app.post('/api/rider/login', writeLimiter, async (req, res, next) => {
+  try {
+    const parsed = riderLoginBody.safeParse(req.body ?? {});
+    if (!parsed.success) return apiError(res, 400, 'Valid email and password are required.');
+    const email = parsed.data.email.toLowerCase();
+    const user = await prisma.user.findUnique({
+      where: { email },
+      include: { riderProfile: true },
+    });
+    if (!user || user.role !== 'RIDER' || !user.passwordHash || !(await verifyPassword(parsed.data.password, user.passwordHash))) {
+      return apiError(res, 401, 'Invalid rider email or password.');
+    }
+    if (!user.riderProfile) return apiError(res, 403, 'This account does not have a rider profile.');
+    const token = await issueRiderToken({ id: user.riderProfile.id, userId: user.id });
+    res.json({
+      token,
+      rider: { id: user.riderProfile.id, available: user.riderProfile.available, user: { id: user.id, name: user.name, role: user.role } },
+    });
+  } catch (e) { next(e); }
+});
+
+
+/* ------------------------------------------------------------------ */
+/* Rider APIs — every request is scoped to the authenticated rider     */
+/* ------------------------------------------------------------------ */
+app.get('/api/rider/profile', requireRider, async (req, res) => {
+  const rider = (req as any).rider;
+  res.json(rider);
+});
+
+app.patch('/api/rider/availability', requireRider, writeLimiter, async (req, res, next) => {
   try {
     if (typeof req.body?.available !== 'boolean') return apiError(res, 400, 'Availability must be true or false.');
-    const demo = await getDemoRider();
-    const rider = await prisma.rider.update({ where: { id: demo.id }, data: { available: req.body.available } });
-    io.emit('rider:availability', rider);
+    const current = (req as any).rider;
+    const rider = await prisma.rider.update({ where: { id: current.id }, data: { available: req.body.available } });
+    io.emit('rider:availability', { id: rider.id, available: rider.available });
     schedulePush();
     res.json(rider);
   } catch (e) { next(e); }
 });
 
-app.get('/api/rider/orders', async (_req, res, next) => {
+app.get('/api/rider/orders', requireRider, async (req, res, next) => {
   try {
-    const rider = await getDemoRider();
+    const rider = (req as any).rider;
     res.json(await prisma.order.findMany({
       where: { OR: [{ riderId: rider.id }, { riderId: null, status: 'PENDING' }] },
       include: orderInclude, orderBy: { createdAt: 'asc' }, take: 200,
@@ -281,20 +390,22 @@ app.get('/api/rider/orders', async (_req, res, next) => {
   } catch (e) { next(e); }
 });
 
-app.post('/api/rider/orders/:id/accept', writeLimiter, async (req, res, next) => {
+app.post('/api/rider/orders/:id/accept', requireRider, writeLimiter, async (req, res, next) => {
   try {
-    const rider = await getDemoRider();
+    const rider = (req as any).rider;
     const orderId = String(req.params.id);
     const n = await prisma.$transaction(async (tx) => {
-      const r = await tx.order.updateMany({
+      const result = await tx.order.updateMany({
         where: { id: orderId, riderId: null, status: 'PENDING' },
         data: { riderId: rider.id, status: 'ACCEPTED', acceptedAt: new Date() },
       });
-      if (r.count === 0) return 0;
-      await tx.deliveryEvent.create({ data: { orderId, status: 'ACCEPTED', description: 'Order accepted by demo rider', actor: 'RIDER_DEMO' } });
-      return r.count;
+      if (result.count === 0) return 0;
+      await tx.deliveryEvent.create({
+        data: { orderId, status: 'ACCEPTED', description: `Order accepted by ${rider.user.name}`, actor: `RIDER:${rider.id}` },
+      });
+      return result.count;
     });
-    if (n === 0) return apiError(res, 409, 'This order is no longer available.');
+    if (n === 0) return apiError(res, 409, 'This order is no longer available. Another rider may have accepted it.');
     const order = await prisma.order.findUnique({ where: { id: orderId }, include: orderInclude });
     schedulePush();
     io.emit('order:accepted', order);
@@ -302,27 +413,30 @@ app.post('/api/rider/orders/:id/accept', writeLimiter, async (req, res, next) =>
   } catch (e) { next(e); }
 });
 
-app.patch('/api/rider/orders/:id/status', writeLimiter, async (req, res, next) => {
+app.patch('/api/rider/orders/:id/status', requireRider, writeLimiter, async (req, res, next) => {
   try {
-    const rider = await getDemoRider();
+    const rider = (req as any).rider;
     const orderId = String(req.params.id);
-    const next_ = req.body?.status as OrderStatus;
-    if (!ORDER_STATUSES.includes(next_)) return apiError(res, 400, 'Invalid order status.');
-    if (!['PICKED_UP', 'IN_TRANSIT', 'DELIVERED'].includes(next_)) return apiError(res, 400, 'Riders cannot set this status.');
+    const nextStatus = req.body?.status as OrderStatus;
+    if (!ORDER_STATUSES.includes(nextStatus)) return apiError(res, 400, 'Invalid order status.');
+    if (!['PICKED_UP', 'IN_TRANSIT', 'DELIVERED'].includes(nextStatus)) return apiError(res, 400, 'Riders cannot set this status.');
     const order = await prisma.order.findUnique({ where: { id: orderId } });
     if (!order || order.riderId !== rider.id) return apiError(res, 404, 'Order not found for this rider.');
     const allowed: Record<string, string[]> = { ACCEPTED: ['PICKED_UP'], PICKED_UP: ['IN_TRANSIT'], IN_TRANSIT: ['DELIVERED'] };
-    if (!(allowed[order.status] || []).includes(next_)) return apiError(res, 409, `Cannot move order from ${order.status} to ${next_}.`);
+    if (!(allowed[order.status] || []).includes(nextStatus)) return apiError(res, 409, `Cannot move order from ${order.status} to ${nextStatus}.`);
     const updated = await prisma.$transaction(async (tx) => {
-      const u = await tx.order.updateMany({
+      const result = await tx.order.updateMany({
         where: { id: order.id, riderId: rider.id, status: order.status },
-        data: { status: next_, ...statusTimestamps(next_) },
+        data: { status: nextStatus, ...statusTimestamps(nextStatus) },
       });
-      if (u.count === 0) return null;
+      if (result.count === 0) return null;
       await tx.deliveryEvent.create({
-        data: { orderId: order.id, status: next_, description: `Order status changed to ${next_}`, actor: 'RIDER_DEMO', latitude: rider.latitude ?? null, longitude: rider.longitude ?? null },
+        data: {
+          orderId: order.id, status: nextStatus, description: `Order status changed to ${nextStatus}`,
+          actor: `RIDER:${rider.id}`, latitude: rider.latitude ?? null, longitude: rider.longitude ?? null,
+        },
       });
-      return tx.order.findUnique({ where: { id: order.id } });
+      return tx.order.findUnique({ where: { id: order.id }, include: orderInclude });
     });
     if (!updated) return apiError(res, 409, 'Order status changed concurrently. Refresh and try again.');
     schedulePush();
@@ -331,16 +445,16 @@ app.patch('/api/rider/orders/:id/status', writeLimiter, async (req, res, next) =
   } catch (e) { next(e); }
 });
 
-app.patch('/api/rider/location', rateLimit({ windowMs: 60_000, limit: 120 }), async (req, res, next) => {
+app.patch('/api/rider/location', requireRider, rateLimit({ windowMs: 60_000, limit: 120 }), async (req, res, next) => {
   try {
     const { latitude, longitude, heading } = req.body ?? {};
     if (!validCoordinate(latitude, longitude)) return apiError(res, 400, 'Valid latitude and longitude are required.');
     if (heading !== undefined && heading !== null && (!isFiniteNumber(heading) || heading < 0 || heading >= 360)) {
       return apiError(res, 400, 'Heading must be between 0 and 359.');
     }
-    const demo = await getDemoRider();
+    const current = (req as any).rider;
     const rider = await prisma.rider.update({
-      where: { id: demo.id },
+      where: { id: current.id },
       data: { latitude, longitude, ...(isFiniteNumber(heading) ? { heading } : {}), lastSeen: new Date() },
     });
     io.emit('rider:location', { id: rider.id, latitude, longitude, heading: rider.heading });
