@@ -60,7 +60,8 @@ const EXPRESS_FEE = 25;
 const PAGE_SIZE = 8;
 const statusLabel = (s) =>
   s ? s.replaceAll("_", " ").toLowerCase().replace(/^./, (c) => c.toUpperCase()) : "Unknown";
-const shortId = (id) => (id ? `#${String(id).slice(0, 6)}` : "—");
+// CUID IDs share a common prefix, so show the unique trailing characters.
+const shortId = (id) => (id ? `#${String(id).slice(-8).toUpperCase()}` : "—");
 const fmtKm = (v) => (Number.isFinite(Number(v)) && v !== null && v !== undefined ? `${Number(v).toFixed(2)} km` : "—");
 const fmtMs = (v) => (Number.isFinite(Number(v)) && v !== null && v !== undefined ? `${Number(v).toFixed(1)} ms` : "—");
 /* (fifo - optimized) / fifo * 100 */
@@ -301,23 +302,17 @@ function CustomerPortal({ toast, onBooked }) {
   /* ---- fare (same formula as before, itemised) ---- */
   const fare = useMemo(() => {
     if (!route || !pickup || !drop) return null;
-    // Match the backend quote() exactly: Haversine distance × 1.25,
-    // ₹10/km + ₹35 base + optional ₹25 Express fee.
-    const toRad = (value) => (value * Math.PI) / 180;
-    const dLat = toRad(drop.lat - pickup.lat);
-    const dLng = toRad(drop.lng - pickup.lng);
-    const lat1 = toRad(pickup.lat);
-    const lat2 = toRad(drop.lat);
-    const h =
-      Math.sin(dLat / 2) ** 2 +
-      Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
-    const straightKm = 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(h)));
+    // Keep the displayed fare consistent with the backend order-creation formula:
+    // straight-line distance × 1.25, then ₹10/km, ₹35 base, ₹25 express.
+    const straightKm = Math.hypot(
+      (pickup.lng - drop.lng) * 85,
+      (pickup.lat - drop.lat) * 111
+    );
     const estimatedRoadKm = straightKm * 1.25;
     const distanceCharge = estimatedRoadKm * PER_KM;
     const express = priority === "express" ? EXPRESS_FEE : 0;
     const total = Math.round((BASE_FARE + distanceCharge + express) * 100) / 100;
-    const etaMinutes = Math.max(10, Math.round((estimatedRoadKm / 22) * 60));
-    return { base: BASE_FARE, distanceCharge, express, total, estimatedRoadKm, etaMinutes };
+    return { base: BASE_FARE, distanceCharge, express, total, estimatedRoadKm };
   }, [route, pickup, drop, priority]);
   /* ---- location setters ---- */
   const setLocation = (m, loc) => {
@@ -582,7 +577,7 @@ function CustomerPortal({ toast, onBooked }) {
             <>
               <div className="estimate-top num">
                 <div><span>Distance</span><strong>{route.distance.toFixed(1)} km</strong></div>
-                <div><span>Est. time</span><strong>{fare?.etaMinutes ?? Math.round(route.duration)} min</strong></div>
+                <div><span>Est. time</span><strong>{Math.round(route.duration)} min</strong></div>
               </div>
               <hr />
               <div className="summary-row num"><span>Base fare</span><strong>₹{fare.base}</strong></div>
@@ -656,7 +651,7 @@ function CustomerPortal({ toast, onBooked }) {
           <div className="summary-row"><span>Drop-off</span><strong>{drop.name}</strong></div>
           <div className="summary-row"><span>Package</span><strong>{item}</strong></div>
           <div className="summary-row"><span>Speed</span><strong>{priority === "express" ? "Express" : "Standard"}</strong></div>
-          <div className="summary-row num"><span>Distance / time</span><strong>{route.distance.toFixed(1)} km · {fare.etaMinutes} min</strong></div>
+          <div className="summary-row num"><span>Distance / time</span><strong>{route.distance.toFixed(1)} km · {Math.round(route.duration)} min</strong></div>
           <div className="summary-row summary-total num"><span>Total fare</span><strong>₹{fare.total}</strong></div>
         </Modal>
       )}
