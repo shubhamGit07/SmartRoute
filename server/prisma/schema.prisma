@@ -1,4 +1,3 @@
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -65,7 +64,7 @@ model Rider {
 }
 
 model Order {
-  id              String        @id @default(cuid())
+  id              String        @id @default(uuid())
   itemDescription  String
   priority         OrderPriority @default(STANDARD)
   status           OrderStatus  @default(PENDING)
